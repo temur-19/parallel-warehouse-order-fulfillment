@@ -62,24 +62,20 @@ mpiexec -n 4 venv/bin/python -m app.ml.train
 
 Rank 0 reads and splits the dataset, then sends one stratified training shard
 to each MPI process. Each process fits one model with native CPU threading
-limited to one thread; rank 0 averages their fraud probabilities, evaluates
-the ensemble, and saves it to `app/ml/model.pkl`. This artifact is separate
-from the CUDA model used by the prediction API. Use the same project code and
+limited to one thread; rank 0 combines their pipelines into the CPU ensemble
+and saves it to `app/ml/model.pkl`. Use the same project code and
 dataset path on all ranks; only rank 0 reads the dataset. The MPI ensemble
 trains on a fraction of the training rows per model, so compare its evaluation
 metrics with prior results before using it in production.
 
-`app.ml.predict.predict_transaction(data)` loads
-`app/ml/cuda_train_fast.pkl` on first use and returns the raw model probability
-(`model_risk_score`), trained fraud threshold (`fraud_threshold`), contextual
-risk (`contextual_risk_score`), combined review risk (`risk_score`), and the
-model-only `is_fraud` decision. The version-3 CUDA artifact uses only the PaySim fields
-shared with the transaction API: `step`, `amount`, `oldbalanceOrg`,
-`oldbalanceDest`, `isFlaggedFraud`, and categorical `type`. Other API fields
-such as currency, country, city, recent transaction count, and device status
-are not learned model inputs because the current PaySim training dataset does
-not contain them. Recent-transaction and device data now feed the separate,
-explicit contextual risk overlay described below.
+`app.ml.predict.predict_transaction(data)` loads `app/ml/model.pkl` on first
+use and returns the raw model probability (`model_risk_score`), fraud
+threshold (`fraud_threshold`), contextual risk (`contextual_risk_score`),
+combined review risk (`risk_score`), and the model-only `is_fraud` decision.
+The CPU model uses the PaySim fields shared with the transaction API:
+`step`, `amount`, `oldbalanceOrg`, `oldbalanceDest`, `isFlaggedFraud`, and
+categorical `type`. Currency, country, city, recent transaction count, and
+device status are contextual inputs rather than learned model inputs.
 The response includes up to three model-based reasons, each identifying the
 feature, its transaction value, the comparison baseline, and its impact on the
 risk score. The frontend shows these under “Shubhalilikka ta’sir qilgan
@@ -168,17 +164,21 @@ generate a strong value with `python -c "import secrets; print(secrets.token_url
 The token is required for transfers and transaction-detail requests, and a
 transfer can only be sent from the logged-in user's own card.
 
-### CUDA Training
+### CPU Parallel Training
 
-The optional PyTorch trainer uses the NVIDIA GPU to train a mini-batch
-fraud-detection model and reports accuracy, precision, recall, F1, ROC-AUC,
-training throughput, and elapsed times. Install a CUDA-enabled PyTorch build
-compatible with your NVIDIA driver, then run from the project root:
+Training uses scikit-learn and MPI on ordinary CPU servers. It does not
+require NVIDIA CUDA or PyTorch:
 
 ```bash
-venv/bin/python -m app.ml.cuda_train
+venv/bin/python -m app.ml.train
 ```
 
-The model weights, preprocessing values, evaluation metrics, and timing
-results are saved together in `app/ml/cuda_train_fast.pkl`. This version-3
-artifact is the one loaded by the prediction API.
+For parallel training across MPI ranks:
+
+```bash
+mpiexec -n 4 venv/bin/python -m app.ml.train
+```
+
+The trained CPU ensemble is saved to `app/ml/model.pkl` and loaded by the
+prediction API. `python -m app.ml.cuda_train` remains as a compatibility
+entry point for existing run commands, but now starts CPU/MPI training.

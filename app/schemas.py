@@ -50,3 +50,5 @@ class GetUserBalance(BaseModel):
     total_balance: Decimal
     currency: str
     cards_count: int
+
+

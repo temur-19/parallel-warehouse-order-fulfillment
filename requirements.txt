@@ -25,4 +25,3 @@ threadpoolctl
 mpi4py
 aiosqlite
 uvicorn
-torch

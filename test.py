@@ -42,11 +42,6 @@
 #       if hasattr(model, "feature_names_in_")
 #       else "Pipeline darajasida mavjud emas")
 
-import torch
+import os
 
-print(torch.cuda.is_available())        # True bo'lishi kerak
-print(torch.cuda.device_count())
-print(torch.cuda.get_device_name(0))
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print("Device:", device)
+print("CPU count:", os.cpu_count())
