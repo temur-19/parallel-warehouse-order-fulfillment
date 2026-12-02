@@ -60,8 +60,10 @@ async def lifespan(app: FastAPI):
     try:
         await configure_telegram_webhook()
     except (RuntimeError, httpx.HTTPError):
-        logger.exception("Could not configure the Telegram webhook")
-        raise
+        logger.exception(
+            "Could not configure the Telegram webhook; API will continue "
+            "without a registered Telegram callback"
+        )
     yield
 
 
@@ -69,6 +71,24 @@ app = FastAPI(
     title="Parallel Fraud Detection API",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+@app.get("/health", include_in_schema=False)
+async def health():
+    model_path = Path(__file__).parent / "ml" / "model.pkl"
+    return {
+        "status": "ok",
+        "model_ready": model_path.is_file(),
+    }
 
 
 transaction_router = APIRouter(prefix="/transaction")

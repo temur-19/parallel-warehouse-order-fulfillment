@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any, Mapping, TypedDict
 
 import joblib
@@ -48,30 +50,45 @@ CONTEXT_FEATURE_LABELS = {
 
 
 @lru_cache(maxsize=1)
-def _load_model() -> tuple[Any, np.ndarray]:
+def _load_model() -> tuple[list[Any], np.ndarray]:
     if not MODEL_PATH.is_file():
         raise FileNotFoundError(
             f"Trained CPU model not found at {MODEL_PATH}. "
-            "Run `python -m app.ml.train` or `mpiexec -n 4 python -m app.ml.train`."
+            "Run `python -m app.ml.train --workers 16`."
         )
 
-    model = joblib.load(MODEL_PATH)
-    feature_names = getattr(model, "feature_names_in_", None)
+    try:
+        artifact = joblib.load(MODEL_PATH)
+    except AttributeError as error:
+        raise ValueError(
+            "The saved model uses a training-only class that is unavailable "
+            "to the API. Retrain it with the current app.ml.train module."
+        ) from error
+    models = list(artifact) if isinstance(artifact, (list, tuple)) else [artifact]
+    if not models:
+        raise ValueError("CPU model artifact contains no estimators.")
+    if any(not hasattr(model, "predict_proba") for model in models):
+        raise ValueError("CPU model artifact contains an invalid estimator.")
+
+    feature_names = getattr(models[0], "feature_names_in_", None)
     if feature_names is None:
         raise ValueError("CPU model does not expose feature_names_in_.")
-    return model, np.asarray(feature_names, dtype=object)
+    return models, np.asarray(feature_names, dtype=object)
 
 
-def _model_probability(model: Any, row: pd.DataFrame) -> float:
-    if not hasattr(model, "predict_proba"):
-        raise ValueError("Loaded CPU model does not support predict_proba.")
+def _model_probability(models: Sequence[Any], row: pd.DataFrame) -> float:
+    if not models:
+        raise ValueError("At least one trained estimator is required.")
 
-    classes = list(getattr(model, "classes_", (0, 1)))
-    if 1 not in classes:
-        return float(model.predict_proba(row)[0].max())
-    fraud_index = classes.index(1)
-    probability = model.predict_proba(row)[0, fraud_index]
-    return float(np.clip(probability, 0.0, 1.0))
+    probabilities = []
+    for model in models:
+        classes = list(getattr(model, "classes_", (0, 1)))
+        if 1 not in classes:
+            raise ValueError("Loaded CPU model does not contain fraud class 1.")
+        fraud_index = classes.index(1)
+        probabilities.append(float(model.predict_proba(row)[0, fraud_index]))
+
+    return float(np.clip(np.mean(probabilities), 0.0, 1.0))
 
 
 async def predict_transaction(
@@ -85,7 +102,10 @@ async def predict_transaction(
     row_values: dict[str, Any] = {}
     for feature in feature_names:
         if feature in data:
-            row_values[str(feature)] = data[feature]
+            value = data[feature]
+            row_values[str(feature)] = (
+                float(value) if isinstance(value, Decimal) else value
+            )
         elif feature in ("type", "nameDest", "nameOrig"):
             row_values[str(feature)] = data.get(feature, "TRANSFER")
         else:

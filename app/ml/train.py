@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import argparse
 import sys
 import warnings
+from collections.abc import Sequence
+from multiprocessing import Pool, cpu_count
 from pathlib import Path
 from time import perf_counter
 
 import joblib
+import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -21,13 +25,9 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
-from threadpoolctl import threadpool_limits
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from app.ml.parallel_reduce import ParallelReduceClassifier
-
 
 # ============================================================
 # SOZLAMALAR
@@ -260,11 +260,39 @@ def create_model_template(numeric_features, categorical_features):
     ])
 
 
-def report_and_save_model(model, X_test, y_test, total_start):
+def _fit_one_shard(arguments):
+    shard_index, X_shard, y_shard, numeric_features, categorical_features = arguments
+    training_start = perf_counter()
+    model = create_model_template(numeric_features, categorical_features)
+    model.fit(X_shard, y_shard)
+    training_seconds = perf_counter() - training_start
+    print(
+        f"CPU jarayon {shard_index}: "
+        f"{len(y_shard):,} train qatori, "
+        f"{training_seconds:.2f} sekund",
+        flush=True,
+    )
+    return model
+
+
+def report_and_save_model(models: Sequence[Pipeline], X_test, y_test, total_start):
+    if not models:
+        raise ValueError("Kamida bitta o'qitilgan model kerak.")
+
     print("\nTest ma'lumotlari orqali model tekshirilmoqda...")
-    y_pred = model.predict(X_test)
-    fraud_class_index = list(model.classes_).index(1)
-    y_proba = model.predict_proba(X_test)[:, fraud_class_index]
+    classes = np.asarray(models[0].classes_)
+    if 1 not in classes:
+        raise ValueError("O'qitilgan modellarda fraud sinfi (1) topilmadi.")
+    if any(not np.array_equal(model.classes_, classes) for model in models[1:]):
+        raise ValueError("Barcha modellarning sinflari bir xil bo'lishi kerak.")
+
+    probabilities = np.mean(
+        [model.predict_proba(X_test) for model in models],
+        axis=0,
+    )
+    y_pred = classes[np.argmax(probabilities, axis=1)]
+    fraud_class_index = list(classes).index(1)
+    y_proba = probabilities[:, fraud_class_index]
 
     accuracy = accuracy_score(y_test, y_pred)
     precision = precision_score(y_test, y_pred, zero_division=0)
@@ -284,7 +312,7 @@ def report_and_save_model(model, X_test, y_test, total_start):
     print(confusion_matrix(y_test, y_pred))
 
     print("\nModel saqlanmoqda...")
-    joblib.dump(model, MODEL_PATH)
+    joblib.dump(list(models), MODEL_PATH)
     total_seconds = perf_counter() - total_start
     print("\n" + "=" * 60)
     print("MODEL MUVAFFAQIYATLI SAQLANDI")
@@ -292,113 +320,83 @@ def report_and_save_model(model, X_test, y_test, total_start):
     print(f"Model manzili: {MODEL_PATH}")
     print(f"Fayl mavjud: {MODEL_PATH.exists()}")
     print(f"Umumiy bajarilish vaqti: {total_seconds:.2f} sekund")
-    return model
+    return list(models)
 
 
 
 
-def train_mpi_model(total_start):
-    try:
-        from mpi4py import MPI
-    except ImportError as error:
-        raise RuntimeError(
-            "MPI training requires mpi4py and an MPI runtime. "
-            "Install project dependencies and an MPI implementation, then "
-            "launch with `mpiexec -n 4 python -m app.ml.train`."
-        ) from error
+def train_parallel_model(total_start, worker_count: int | None = None):
+    (
+        X_train,
+        X_test,
+        y_train,
+        y_test,
+        _,
+        numeric_features,
+        categorical_features,
+        _,
+    ) = load_training_data()
 
-    comm = MPI.COMM_WORLD
-    rank = comm.Get_rank()
-    world_size = comm.Get_size()
-    setup_error = None
-    root_exception = None
-    payloads = None
-    model_template = None
-    X_test = None
-    y_test = None
+    available_workers = max(1, cpu_count() or 1)
+    if worker_count is None:
+        worker_count = available_workers
+    worker_count = max(1, min(worker_count, available_workers))
+    if int(y_train.value_counts().min()) < worker_count:
+        raise ValueError(
+            "CPU jarayonlar soni har bir sinfdagi train "
+            "namunalari sonidan oshmasligi kerak."
+        )
 
-    if rank == 0:
-        try:
-            (
-                X_train,
-                X_test,
-                y_train,
-                y_test,
-                _,
-                numeric_features,
-                categorical_features,
-                _,
-            ) = load_training_data()
-            if int(y_train.value_counts().min()) < world_size:
-                raise ValueError(
-                    "MPI processlar soni har bir sinfdagi train "
-                    "namunalari sonidan oshmasligi kerak."
-                )
-            if world_size == 1:
-                payloads = [(X_train, y_train)]
-            else:
-                splitter = StratifiedKFold(
-                    n_splits=world_size,
-                    shuffle=True,
-                    random_state=RANDOM_STATE,
-                )
-                payloads = [
-                    (
-                        X_train.iloc[indices].copy(),
-                        y_train.iloc[indices].copy(),
-                    )
-                    for _, indices in splitter.split(X_train, y_train)
-                ]
-            model_template = create_model_template(
-                numeric_features,
-                categorical_features,
-            )
-        except Exception as error:
-            root_exception = error
-            setup_error = f"{type(error).__name__}: {error}"
+    if worker_count == 1:
+        shards = [(X_train, y_train)]
+    else:
+        splitter = StratifiedKFold(
+            n_splits=worker_count,
+            shuffle=True,
+            random_state=RANDOM_STATE,
+        )
+        shards = [
+            (X_train.iloc[indices].copy(), y_train.iloc[indices].copy())
+            for _, indices in splitter.split(X_train, y_train)
+        ]
 
-    setup_error = comm.bcast(setup_error, root=0)
-    if setup_error is not None:
-        if root_exception is not None:
-            raise root_exception
-        raise RuntimeError(f"MPI training setup failed on rank 0: {setup_error}")
-
-    model_template = comm.bcast(model_template, root=0)
-    local_X, local_y = comm.scatter(payloads, root=0)
+    arguments = [
+        (
+            shard_index,
+            X_shard,
+            y_shard,
+            numeric_features,
+            categorical_features,
+        )
+        for shard_index, (X_shard, y_shard) in enumerate(shards, start=1)
+    ]
 
     print(
-        f"MPI rank {rank}/{world_size}: "
-        f"{len(local_y):,} train qatori, OpenMP=1 thread"
+        f"{worker_count} ta CPU jarayoni bilan o'qitish boshlandi "
+        f"({available_workers} ta CPU mavjud)"
     )
     training_start = perf_counter()
-    with threadpool_limits(limits=1, user_api="openmp"):
-        model_template.fit(local_X, local_y)
-    local_training_seconds = perf_counter() - training_start
+    with Pool(processes=worker_count) as pool:
+        fitted_models = pool.map(_fit_one_shard, arguments)
     print(
-        f"MPI rank {rank}: o'qitish "
-        f"{local_training_seconds:.2f} sekund"
+        f"Barcha CPU jarayonlari tugadi: "
+        f"{perf_counter() - training_start:.2f} sekund"
     )
 
-    fitted_models = comm.gather(model_template, root=0)
-    if rank != 0:
-        return None
-
-    model = ParallelReduceClassifier(fitted_models)
     print(
-        f"MPI orqali {world_size} model birlashtirildi. "
-        "Har bir model alohida stratified data shardida o'qitilgan."
+        f"{worker_count} ta model mustaqil stratified data shardlarida o'qitildi."
     )
-    return report_and_save_model(model, X_test, y_test, total_start)
+    return report_and_save_model(fitted_models, X_test, y_test, total_start)
 
 
-def train_model():
+def train_model(worker_count: int | None = None):
     total_start = perf_counter()
     print("\n" + "=" * 60)
-    print("MPI PARALLEL FRAUD DETECTION MODEL TRAINING")
+    print("CPU PARALLEL FRAUD DETECTION MODEL TRAINING")
     print("=" * 60)
     print(f"\nDataset: {DATASET_PATH}")
     print(f"Model saqlanadigan joy: {MODEL_PATH}")
-    return train_mpi_model(total_start)
+    return train_parallel_model(total_start, worker_count)
 
 
 
@@ -408,5 +406,17 @@ if __name__ == "__main__":
         "ignore",
         category=UserWarning,
     )
-    train_model()
+    parser = argparse.ArgumentParser(
+        description="CPU jarayonlari bilan parallel fraud model o'qitish"
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel Python jarayonlari soni (standart: barcha mavjud CPU)",
+    )
+    arguments = parser.parse_args()
+    if arguments.workers is not None and arguments.workers < 1:
+        parser.error("--workers 1 yoki undan katta bo'lishi kerak")
+    train_model(arguments.workers)
 

@@ -45,28 +45,25 @@ pip install -r requirements.txt
 Training reads `data/PS_20174392719_1491204439457_log.csv` and uses
 `isFraud` as the target (`1` for fraud, `0` for legitimate transactions).
 Categorical columns are one-hot encoded, with infrequent values grouped to
-limit high-cardinality expansion. The trainer uses MPI to divide the training
-data between processes.
+limit high-cardinality expansion. The trainer uses Python multiprocessing to
+divide the training data between CPU processes.
 
 Because histogram gradient boosting requires dense input, the encoded
 features are converted to a dense matrix during training. The trained model is
 saved to `app/ml/model.pkl`. The training script reports holdout
 accuracy, precision, recall, F1-score, and ROC-AUC.
 
-Install an MPI implementation (such as Open MPI) on every participating
-machine, then run from the project root:
+Run from the project root:
 
 ```bash
-mpiexec -n 4 venv/bin/python -m app.ml.train
+venv/bin/python -m app.ml.train
 ```
 
-Rank 0 reads and splits the dataset, then sends one stratified training shard
-to each MPI process. Each process fits one model with native CPU threading
-limited to one thread; rank 0 combines their pipelines into the CPU ensemble
-and saves it to `app/ml/model.pkl`. Use the same project code and
-dataset path on all ranks; only rank 0 reads the dataset. The MPI ensemble
-trains on a fraction of the training rows per model, so compare its evaluation
-metrics with prior results before using it in production.
+The trainer splits the dataset into stratified training shards and sends each
+shard to a separate Python CPU process. It combines the fitted pipelines into
+a CPU ensemble and saves it to `app/ml/model.pkl`.
+The ensemble trains on a fraction of the training rows per model, so compare
+its evaluation metrics with prior results before using it in production.
 
 `app.ml.predict.predict_transaction(data)` loads `app/ml/model.pkl` on first
 use and returns the raw model probability (`model_risk_score`), fraud
@@ -123,10 +120,13 @@ Generate a Telegram webhook secret, for example, with
 The admin must start the bot once in a private chat before the bot can message
 them. The application registers the webhook at startup. The webhook requires
 Telegram's secret-token header and accepts callbacks only from the configured
-admin in the admin's private chat. A suspicious transfer remains pending and
-does not reserve or debit balance. The alert includes the sender's name and
-phone, card suffixes, recipient name, location, recent-attempt count, device
-label, and risk reasons. The admin can retrieve the phone number from the
+admin in the admin's private chat. Approval buttons are included only after
+Telegram confirms webhook registration; the HTTPS endpoint must be publicly
+reachable from Telegram, not just from the development machine. A suspicious
+transfer remains pending and does not reserve or debit balance. The alert
+includes the sender's name and phone, card suffixes, recipient name, location,
+recent-attempt count, device label, and risk reasons. The admin can retrieve
+the phone number from the
 contact button and must independently call and verify the customer before
 pressing the approval button. That one-time action atomically debits and
 credits the internal account balances and records the admin decision.
@@ -166,19 +166,47 @@ transfer can only be sent from the logged-in user's own card.
 
 ### CPU Parallel Training
 
-Training uses scikit-learn and MPI on ordinary CPU servers. It does not
-require NVIDIA CUDA or PyTorch:
+Training uses Python `multiprocessing` and scikit-learn on ordinary CPU
+servers. It does not require NVIDIA CUDA, PyTorch, MPI, or OpenMP setup:
 
 ```bash
 venv/bin/python -m app.ml.train
 ```
 
-For parallel training across MPI ranks:
-
-```bash
-mpiexec -n 4 venv/bin/python -m app.ml.train
-```
-
 The trained CPU ensemble is saved to `app/ml/model.pkl` and loaded by the
 prediction API. `python -m app.ml.cuda_train` remains as a compatibility
-entry point for existing run commands, but now starts CPU/MPI training.
+entry point for existing run commands, but now starts CPU multiprocessing
+training.
+
+## Docker deploy
+
+Model fayli tayyor bo‘lgach Docker image va xizmatni ishga tushiring:
+
+```bash
+docker compose -f docker--compose.yml up -d --build
+```
+
+Ilova `http://localhost:8000` manzilida ochiladi. Deploy holatini tekshirish:
+
+```bash
+curl http://localhost:8000/health
+```
+
+JavaScript frontend, login va register sahifalari FastAPI orqali bir xil
+domenning `/`, `/login/` va `/register/` yo‘llarida ochiladi.
+
+Kalitlarni `.env` ichida saqlang; Docker image ichiga `.env` nusxalanmaydi.
+Production server uchun `TELEGRAM_WEBHOOK_URL` Internetdan yetib keladigan
+HTTPS URL bo‘lishi kerak. Masalan:
+
+```text
+TELEGRAM_WEBHOOK_URL=https://example.com/telegram/webhook
+```
+
+SQLite ma’lumotlar `api-data` Docker volume’ida saqlanadi:
+
+```bash
+docker compose -f docker--compose.yml logs -f api
+docker compose -f docker--compose.yml down
+docker compose -f docker--compose.yml down -v
+```

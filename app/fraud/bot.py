@@ -10,10 +10,11 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 ADMIN_ID = os.getenv("TELEGRAM_ADMIN_ID")
 WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL")
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET")
+_WEBHOOK_CONFIGURED = False
 
 
 def telegram_approval_enabled() -> bool:
-    return bool(WEBHOOK_URL and WEBHOOK_SECRET)
+    return _WEBHOOK_CONFIGURED
 
 
 async def _telegram_request(method: str, payload: dict) -> dict:
@@ -23,25 +24,32 @@ async def _telegram_request(method: str, payload: dict) -> dict:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
     async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.post(url, json=payload)
-        response.raise_for_status()
-
         try:
-            result = response.json()
-        except ValueError as error:
-            raise RuntimeError("Telegram API yaroqsiz javob qaytardi") from error
-
-        if not isinstance(result, dict) or not result.get("ok"):
-            description = (
-                result.get("description", "noma’lum sabab")
-                if isinstance(result, dict)
-                else "kutilmagan javob formati"
-            )
+            response = await client.post(url, json=payload)
+        except httpx.HTTPError as error:
             raise RuntimeError(
-                f"Telegram so‘rovi bajarilmadi: {description}"
-            )
+                f"Telegram {method} so‘rovi bajarilmadi "
+                f"({type(error).__name__})"
+            ) from None
 
-        return result
+    try:
+        result = response.json()
+    except ValueError:
+        raise RuntimeError(
+            f"Telegram {method} so‘rovi HTTP {response.status_code} "
+            "qaytardi, lekin javob JSON emas"
+        ) from None
+
+    if not isinstance(result, dict):
+        raise RuntimeError("Telegram API kutilmagan javob formatini qaytardi")
+    if response.is_error or not result.get("ok"):
+        description = result.get("description", "noma’lum sabab")
+        raise RuntimeError(
+            f"Telegram {method} xatosi (HTTP {response.status_code}): "
+            f"{description}"
+        )
+
+    return result
 
 
 async def send_telegram_message(
@@ -84,6 +92,8 @@ async def edit_telegram_message(
 
 
 async def configure_telegram_webhook() -> None:
+    global _WEBHOOK_CONFIGURED
+    _WEBHOOK_CONFIGURED = False
     if not WEBHOOK_URL:
         return
     if not WEBHOOK_SECRET:
@@ -109,3 +119,4 @@ async def configure_telegram_webhook() -> None:
             "allowed_updates": ["callback_query"],
         },
     )
+    _WEBHOOK_CONFIGURED = True
