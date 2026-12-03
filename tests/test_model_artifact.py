@@ -12,6 +12,21 @@ import app.ml.predict as prediction
 
 
 class ModelArtifactTests(unittest.TestCase):
+    def test_threshold_uses_metadata_or_default_when_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            metadata_path = Path(directory) / "model_meta.json"
+            with patch.object(
+                prediction,
+                "MODEL_META_PATH",
+                metadata_path,
+            ):
+                self.assertEqual(prediction._load_threshold(), 0.50)
+                metadata_path.write_text(
+                    '{"fraud_threshold": 0.37}\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(prediction._load_threshold(), 0.37)
+
     def test_cpu_ensemble_artifact_loads_without_training_module_classes(self):
         features = pd.DataFrame({"amount": [1.0, 2.0, 3.0, 4.0]})
         labels = [0, 0, 1, 1]

@@ -150,7 +150,10 @@ class TransactionReview(Base):
     transaction_id: Mapped[int] = mapped_column(
         ForeignKey("transactions.id"), nullable=False, unique=True, index=True
     )
-    admin_telegram_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Preserve the existing SQLite column name while recording admin usernames.
+    reviewer_username: Mapped[str] = mapped_column(
+        "admin_telegram_id", String(32), nullable=False
+    )
     decision: Mapped[str] = mapped_column(String(30), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

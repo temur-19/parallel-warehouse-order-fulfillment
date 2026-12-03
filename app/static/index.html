@@ -945,11 +945,9 @@
         showToast(
           isPending ? 'O‘tkazma tekshiruvda' : 'O‘tkazma qabul qilindi',
           isPending
-            ? result.admin_notified === false
-              ? `Tranzaksiya #${result.transaction_id} tekshiruvda, ammo admin xabari yuborilmadi. Qo‘llab-quvvatlashga murojaat qiling.`
-              : `Tranzaksiya #${result.transaction_id} xavfsizlik tekshiruvidan o‘tmoqda. Mablag‘ hozircha balansda qoladi.`
+            ? `Tranzaksiya #${result.transaction_id} admin tekshiruvini kutmoqda. Mablag‘ hozircha balansda qoladi.`
             : `Tranzaksiya #${result.transaction_id} muvaffaqiyatli bajarildi.`,
-          isPending && result.admin_notified === false,
+          false,
         );
         form.reset();
         await loadDashboard();

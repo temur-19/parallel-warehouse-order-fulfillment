@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102a27">
+  <title>Flowline | Admin panel</title>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
+    :root { color-scheme:light; --ink:#172522; --muted:#71807b; --paper:#f3f6f2; --line:#e2e9e3; --green:#176b52; --green-dark:#102a27; --lime:#c7ee79; --red:#b64034; --amber:#8b5a13; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--paper); color:var(--ink); font-family:'DM Sans',sans-serif; }
+    button,input { font:inherit; }
+    .topbar { min-height:72px; display:flex; align-items:center; justify-content:space-between; padding:0 clamp(18px,5vw,72px); background:var(--green-dark); color:#fff; }
+    .brand { display:flex; align-items:center; gap:11px; font:700 19px 'Space Grotesk',sans-serif; }
+    .brand-mark { width:31px; height:31px; display:grid; place-items:center; border-radius:8px; background:var(--lime); color:var(--green-dark); }
+    .top-actions { display:flex; align-items:center; gap:18px; color:#d0ddd7; font-size:13px; }
+    .top-actions a { color:inherit; }
+    .top-actions button { padding:8px 12px; border:1px solid #536a62; border-radius:5px; background:transparent; color:#fff; cursor:pointer; }
+    main { width:min(100% - 32px, 1050px); margin:42px auto 72px; }
+    .eyebrow { margin:0 0 7px; color:var(--green); font-size:12px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
+    h1 { margin:0; font:600 clamp(27px,4vw,36px) 'Space Grotesk',sans-serif; }
+    .subtitle { margin:8px 0 26px; color:var(--muted); font-size:14px; line-height:1.55; }
+    .panel { overflow:hidden; border:1px solid var(--line); border-radius:8px; background:#fff; box-shadow:0 14px 40px rgba(24,48,39,.06); }
+    .panel-body { padding:24px; }
+    .login-wrap { width:min(100%, 440px); margin:7vh auto; }
+    .field { display:grid; gap:7px; margin-bottom:16px; }
+    label { color:#43514c; font-size:12px; font-weight:600; }
+    input { width:100%; min-height:44px; padding:10px 12px; border:1px solid #dbe4dc; border-radius:5px; outline:none; }
+    input:focus { border-color:var(--green); box-shadow:0 0 0 3px rgba(23,107,82,.11); }
+    .button { min-height:40px; padding:9px 14px; border:0; border-radius:5px; background:var(--green); color:#fff; font-weight:700; cursor:pointer; }
+    .button:disabled { cursor:wait; opacity:.6; }
+    .button.secondary { border:1px solid #dbe4dc; background:white; color:var(--ink); }
+    .button.danger { background:var(--red); }
+    .button-row { display:flex; flex-wrap:wrap; gap:9px; margin-top:18px; }
+    .message { margin:16px 0 0; padding:12px 14px; border-left:3px solid var(--green); background:#eff7ec; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+    .message.error { border-color:var(--red); background:#fff1ed; }
+    .message[hidden], [hidden] { display:none !important; }
+    .queue-head { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:19px 22px; border-bottom:1px solid var(--line); }
+    .queue-head h2 { margin:0; font:600 19px 'Space Grotesk',sans-serif; }
+    .queue-head p { margin:4px 0 0; color:var(--muted); font-size:12px; }
+    #review-list { display:grid; gap:14px; padding:18px; }
+    .review { padding:18px; border:1px solid var(--line); border-radius:7px; }
+    .review-top { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+    .review h3 { margin:0; font:600 17px 'Space Grotesk',sans-serif; }
+    .risk { display:inline-block; padding:5px 9px; border-radius:20px; background:#fff3dc; color:var(--amber); font-size:12px; font-weight:700; white-space:nowrap; }
+    .details { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px 20px; margin:17px 0 0; }
+    .details div { min-width:0; }
+    .details dt { color:var(--muted); font-size:11px; }
+    .details dd { margin:4px 0 0; font-size:13px; overflow-wrap:anywhere; }
+    .reasons { margin:15px 0 0; padding:12px 14px; border-radius:5px; background:#f6f8f5; font-size:13px; line-height:1.5; }
+    .reasons strong { display:block; margin-bottom:5px; }
+    .reasons ul { margin:0; padding-left:19px; }
+    .empty { padding:38px 20px; color:var(--muted); text-align:center; font-size:14px; }
+    @media (max-width:640px) { main { margin-top:28px; } .details { grid-template-columns:repeat(2,minmax(0,1fr)); } .panel-body { padding:19px; } #review-list { padding:12px; } .review { padding:14px; } .top-actions { gap:9px; } }
+    @media (max-width:390px) { .details { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">↗</span> flowline · admin</div>
+    <div id="top-actions" class="top-actions" hidden>
+      <a href="/">Saytga qaytish</a>
+      <button id="logout" type="button">Chiqish</button>
+    </div>
+  </header>
+  <main>
+    <section id="login-view" class="login-wrap">
+      <p class="eyebrow">Admin panel</p>
+      <h1>Tizimga kirish</h1>
+      <p class="subtitle">Tekshiruv kutilayotgan tranzaksiyalarni ko‘rish uchun admin hisobingiz bilan kiring.</p>
+      <div class="panel">
+        <div class="panel-body">
+          <form id="login-form">
+            <div class="field">
+              <label for="username">Admin login</label>
+              <input id="username" name="username" autocomplete="username" required>
+            </div>
+            <div class="field">
+              <label for="password">Parol</label>
+              <input id="password" name="password" type="password" autocomplete="current-password" required>
+            </div>
+            <button id="login-button" class="button" type="submit">Kirish</button>
+          </form>
+          <p id="login-message" class="message" role="status" aria-live="polite" hidden></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="dashboard-view" hidden>
+      <p class="eyebrow">Xavfsizlik tekshiruvi</p>
+      <h1>Admin panel</h1>
+      <p class="subtitle">Tasdiqlashdan oldin mijoz bilan telefon orqali bog‘lanib, shaxsini mustaqil tekshiring.</p>
+      <div class="panel">
+        <div class="queue-head">
+          <div>
+            <h2>Tekshiruv kutilayotganlar</h2>
+            <p id="last-updated">Yuklanmoqda…</p>
+          </div>
+          <button id="refresh" class="button secondary" type="button">Yangilash</button>
+        </div>
+        <div id="review-list" aria-live="polite"></div>
+      </div>
+      <p id="dashboard-message" class="message" role="status" aria-live="polite" hidden></p>
+    </section>
+  </main>
+  <script>
+    const loginView = document.querySelector('#login-view');
+    const dashboardView = document.querySelector('#dashboard-view');
+    const topActions = document.querySelector('#top-actions');
+    const loginMessage = document.querySelector('#login-message');
+    const dashboardMessage = document.querySelector('#dashboard-message');
+    const reviewList = document.querySelector('#review-list');
+    const lastUpdated = document.querySelector('#last-updated');
+    const tokenKey = 'adminAccessToken';
+    let loadingReviews = false;
+
+    function showMessage(element, text, isError = false) {
+      element.textContent = text;
+      element.classList.toggle('error', isError);
+      element.hidden = false;
+    }
+
+    function clearMessage(element) {
+      element.hidden = true;
+      element.textContent = '';
+      element.classList.remove('error');
+    }
+
+    function setLoggedIn(loggedIn) {
+      loginView.hidden = loggedIn;
+      dashboardView.hidden = !loggedIn;
+      topActions.hidden = !loggedIn;
+    }
+
+    async function request(url, options = {}) {
+      const token = sessionStorage.getItem(tokenKey);
+      const headers = new Headers(options.headers || {});
+      if (options.body) headers.set('Content-Type', 'application/json');
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const response = await fetch(url, { ...options, headers });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (response.status === 401 && token) logout();
+        throw new Error(data.detail || `So‘rov bajarilmadi (HTTP ${response.status})`);
+      }
+      return data;
+    }
+
+    function addDetail(parent, label, value) {
+      const item = document.createElement('div');
+      const term = document.createElement('dt');
+      term.textContent = label;
+      const description = document.createElement('dd');
+      description.textContent = value;
+      item.append(term, description);
+      parent.append(item);
+    }
+
+    function reasonText(reason) {
+      if (typeof reason === 'string') return reason;
+      if (!reason || typeof reason !== 'object') return String(reason);
+      const feature = reason.feature ? `${reason.feature}: ` : '';
+      return `${feature}${reason.description || reason.value || 'Risk signali'}`;
+    }
+
+    function renderReview(review) {
+      const article = document.createElement('article');
+      article.className = 'review';
+      const top = document.createElement('div');
+      top.className = 'review-top';
+      const heading = document.createElement('h3');
+      heading.textContent = `Tranzaksiya #${review.id}`;
+      const risk = document.createElement('span');
+      risk.className = 'risk';
+      risk.textContent = `Risk ${(Number(review.risk_score) * 100).toFixed(1)}%`;
+      top.append(heading, risk);
+
+      const details = document.createElement('dl');
+      details.className = 'details';
+      addDetail(details, 'Jo‘natuvchi', review.sender_name);
+      addDetail(details, 'Telefon', review.sender_phone);
+      addDetail(details, 'Jo‘natuvchi karta', `•••• ${review.sender_card_last4}`);
+      addDetail(details, 'Qabul qiluvchi', review.recipient_name);
+      addDetail(details, 'Qabul qiluvchi karta', `•••• ${review.recipient_card_last4}`);
+      addDetail(details, 'Summa', `${Number(review.amount).toLocaleString('uz-UZ')} ${review.currency}`);
+      addDetail(details, 'Joylashuv', `${review.city}, ${review.country}`);
+      addDetail(details, 'Oxirgi 10 daqiqadagi oldingi tranzaksiyalar', String(review.transactions_last_10_min));
+      addDetail(details, 'Yangi qurilma', review.is_new_device ? 'Ha' : 'Yo‘q');
+      addDetail(details, 'Model xulosasi', review.fraud_status);
+      addDetail(details, 'Yaratilgan vaqt', new Date(review.created_at).toLocaleString('uz-UZ'));
+
+      const reasons = document.createElement('div');
+      reasons.className = 'reasons';
+      const reasonHeading = document.createElement('strong');
+      reasonHeading.textContent = 'Risk signallari';
+      reasons.append(reasonHeading);
+      const reasonItems = Array.isArray(review.reasons) ? review.reasons : [];
+      if (reasonItems.length) {
+        const list = document.createElement('ul');
+        for (const reason of reasonItems) {
+          const item = document.createElement('li');
+          item.textContent = reasonText(reason);
+          list.append(item);
+        }
+        reasons.append(list);
+      } else {
+        const noReasons = document.createElement('span');
+        noReasons.textContent = 'Qo‘shimcha izoh berilmagan.';
+        reasons.append(noReasons);
+      }
+
+      const buttons = document.createElement('div');
+      buttons.className = 'button-row';
+      const approve = document.createElement('button');
+      approve.className = 'button';
+      approve.type = 'button';
+      approve.textContent = 'Tekshirdim — tasdiqlash';
+      approve.addEventListener('click', () => decide(review.id, 'approve', approve));
+      const reject = document.createElement('button');
+      reject.className = 'button danger';
+      reject.type = 'button';
+      reject.textContent = 'Rad etish';
+      reject.addEventListener('click', () => decide(review.id, 'reject', reject));
+      buttons.append(approve, reject);
+      article.append(top, details, reasons, buttons);
+      return article;
+    }
+
+    async function loadReviews() {
+      if (loadingReviews || !sessionStorage.getItem(tokenKey)) return;
+      loadingReviews = true;
+      clearMessage(dashboardMessage);
+      try {
+        const data = await request('/admin/reviews/');
+        reviewList.replaceChildren();
+        if (!data.reviews.length) {
+          const empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = 'Hozircha tekshiruv kutilayotgan tranzaksiyalar yo‘q.';
+          reviewList.append(empty);
+        } else {
+          for (const review of data.reviews) reviewList.append(renderReview(review));
+        }
+        lastUpdated.textContent = `Oxirgi yangilanish: ${new Date().toLocaleTimeString('uz-UZ')}`;
+      } catch (error) {
+        showMessage(dashboardMessage, error.message, true);
+      } finally {
+        loadingReviews = false;
+      }
+    }
+
+    async function decide(transactionId, decision, button) {
+      const isApproval = decision === 'approve';
+      const confirmation = isApproval
+        ? 'Mijoz shaxsi telefon orqali tekshirildimi? Tasdiqlansa, ichki balanslardan pul o‘tkaziladi.'
+        : 'Tranzaksiyani rad etasizmi? Pul o‘tkazilmaydi.';
+      if (!window.confirm(confirmation)) return;
+      button.disabled = true;
+      clearMessage(dashboardMessage);
+      try {
+        await request(`/admin/reviews/${transactionId}/${decision}/`, { method: 'POST' });
+        await loadReviews();
+        showMessage(
+          dashboardMessage,
+          isApproval ? `Tranzaksiya #${transactionId} tasdiqlandi.` : `Tranzaksiya #${transactionId} rad etildi.`,
+        );
+      } catch (error) {
+        showMessage(dashboardMessage, error.message, true);
+        button.disabled = false;
+      }
+    }
+
+    function logout() {
+      sessionStorage.removeItem(tokenKey);
+      setLoggedIn(false);
+      reviewList.replaceChildren();
+    }
+
+    document.querySelector('#login-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = document.querySelector('#login-button');
+      button.disabled = true;
+      clearMessage(loginMessage);
+      try {
+        const data = await request('/admin/login/', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: form.username.value,
+            password: form.password.value,
+          }),
+        });
+        sessionStorage.setItem(tokenKey, data.access_token);
+        form.reset();
+        setLoggedIn(true);
+        await loadReviews();
+      } catch (error) {
+        showMessage(loginMessage, error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.querySelector('#refresh').addEventListener('click', loadReviews);
+    document.querySelector('#logout').addEventListener('click', logout);
+    setLoggedIn(Boolean(sessionStorage.getItem(tokenKey)));
+    if (sessionStorage.getItem(tokenKey)) loadReviews();
+    window.setInterval(loadReviews, 30000);
+  </script>
+</body>
+</html>

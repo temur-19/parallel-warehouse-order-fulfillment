@@ -1,0 +1,21 @@
+{
+  "fraud_threshold": 0.9757002400531826,
+  "threshold_selected_by": "validation_f1",
+  "validation_f1": 0.9984756097560976,
+  "raw_feature_columns": [
+    "step",
+    "amount",
+    "oldbalanceOrg",
+    "oldbalanceDest",
+    "isFlaggedFraud",
+    "type"
+  ],
+  "engineered_feature_columns": [
+    "amount_log",
+    "amount_to_balance",
+    "balance_after_transfer",
+    "drains_account",
+    "dest_is_empty",
+    "hour_of_day"
+  ]
+}

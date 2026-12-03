@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 
@@ -7,14 +8,23 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.main as main
-import app.fraud.notification_bot as notification_bot
 from app.database import Base, get_db
 from app.models import Cards, FraudResult, Transaction, TransactionReview, User
 from app.schemas import TransactionCreate
+from app.security import create_access_token
 
 
 class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.environment = patch.dict(
+            os.environ,
+            {
+                "ADMIN_USERNAME": "review-admin",
+                "ADMIN_PASSWORD": "safe-test-password-123",
+                "JWT_SECRET_KEY": "test-signing-key-that-is-at-least-32-bytes",
+            },
+        )
+        self.environment.start()
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
@@ -23,7 +33,7 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
         )
 
         async with self.session_factory() as session:
-            sender = User(
+            self.sender = User(
                 phone="+998901234567",
                 first_name="Ali",
                 last_name="Valiyev",
@@ -35,10 +45,10 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
                 last_name="Karimov",
                 password="hash",
             )
-            session.add_all((sender, recipient))
+            session.add_all((self.sender, recipient))
             await session.flush()
             self.sender_card = Cards(
-                user_id=sender.id,
+                user_id=self.sender.id,
                 pan_masked="9860000000000001",
                 balance=100_000,
                 is_active=True,
@@ -52,7 +62,7 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
             session.add_all((self.sender_card, self.recipient_card))
             await session.flush()
             self.transaction = Transaction(
-                sender_id=sender.id,
+                sender_id=self.sender.id,
                 receiver_id=recipient.id,
                 amount=10_000,
                 sender_card_number=self.sender_card.id,
@@ -61,9 +71,11 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
                 country="Uzbekistan",
                 city="Tashkent",
                 transaction_status="Pending Review",
+                transactions_last_10_min=2,
+                is_new_device=True,
             )
             self.insufficient_transaction = Transaction(
-                sender_id=sender.id,
+                sender_id=self.sender.id,
                 receiver_id=recipient.id,
                 amount=95_000,
                 sender_card_number=self.sender_card.id,
@@ -83,7 +95,7 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
                         transaction_id=self.transaction_id,
                         risk_score=0.9,
                         status="fraud",
-                        reasons="[]",
+                        reasons='[{"feature":"Yangi qurilma","description":"Yangi qurilma"}]',
                     ),
                     FraudResult(
                         transaction_id=self.insufficient_transaction_id,
@@ -99,73 +111,96 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
             async with self.session_factory() as session:
                 yield session
 
-        self.original_admin_id = main.ADMIN_ID
-        self.original_webhook_secret = main.WEBHOOK_SECRET
-        self.original_answer = main.answer_callback_query
-        self.original_edit = main.edit_telegram_message
         self.original_db_override = main.app.dependency_overrides.get(get_db)
-        main.ADMIN_ID = "123456"
-        main.WEBHOOK_SECRET = "a" * 40
         main.app.dependency_overrides[get_db] = override_db
-        self.callback_responses = []
-
-        async def answer_callback(callback_id, text, show_alert=False):
-            self.callback_responses.append((callback_id, text, show_alert))
-
-        async def edit_message(chat_id, message_id, text):
-            self.callback_responses.append((chat_id, message_id, text))
-
-        main.answer_callback_query = answer_callback
-        main.edit_telegram_message = edit_message
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app),
             base_url="http://test",
         )
+        login = await self.client.post(
+            "/admin/login/",
+            json={
+                "username": "review-admin",
+                "password": "safe-test-password-123",
+            },
+        )
+        self.assertEqual(login.status_code, 200)
+        self.admin_headers = {
+            "Authorization": f"Bearer {login.json()['access_token']}"
+        }
 
     async def asyncTearDown(self):
         await self.client.aclose()
-        main.ADMIN_ID = self.original_admin_id
-        main.WEBHOOK_SECRET = self.original_webhook_secret
-        main.answer_callback_query = self.original_answer
-        main.edit_telegram_message = self.original_edit
         if self.original_db_override is None:
             main.app.dependency_overrides.pop(get_db, None)
         else:
             main.app.dependency_overrides[get_db] = self.original_db_override
         await self.engine.dispose()
+        self.environment.stop()
 
-    def _callback_payload(self, transaction_id, callback_id):
-        return {
-            "callback_query": {
-                "id": callback_id,
-                "from": {"id": 123456},
-                "message": {
-                    "chat": {"id": 123456},
-                    "message_id": 7,
-                },
-                "data": f"approve:{transaction_id}",
-            }
-        }
-
-    async def _approve(self, transaction_id, callback_id):
-        return await self.client.post(
-            "/telegram/webhook",
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": main.WEBHOOK_SECRET
-            },
-            json=self._callback_payload(transaction_id, callback_id),
+    async def test_admin_auth_is_required_and_separate_from_user_auth(self):
+        admin_page = await self.client.get("/admin/")
+        missing_auth = await self.client.get("/admin/reviews/")
+        invalid_login = await self.client.post(
+            "/admin/login/",
+            json={"username": "review-admin", "password": "wrong-password"},
+        )
+        user_token = create_access_token(self.sender)
+        regular_user = await self.client.get(
+            "/admin/reviews/",
+            headers={"Authorization": f"Bearer {user_token}"},
         )
 
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertIn("Flowline | Admin panel", admin_page.text)
+        self.assertEqual(missing_auth.status_code, 401)
+        self.assertEqual(invalid_login.status_code, 401)
+        self.assertEqual(regular_user.status_code, 401)
+
+    async def test_admin_password_must_be_configured_strongly(self):
+        with patch.dict(os.environ, {"ADMIN_PASSWORD": "short"}):
+            response = await self.client.post(
+                "/admin/login/",
+                json={
+                    "username": "review-admin",
+                    "password": "short",
+                },
+            )
+
+        self.assertEqual(response.status_code, 503)
+
+    async def test_admin_can_list_pending_reviews_with_review_details(self):
+        response = await self.client.get(
+            "/admin/reviews/", headers=self.admin_headers
+        )
+
+        self.assertEqual(response.status_code, 200)
+        reviews = response.json()["reviews"]
+        self.assertEqual(len(reviews), 2)
+        review = next(row for row in reviews if row["id"] == self.transaction_id)
+        self.assertEqual(review["sender_phone"], "+998901234567")
+        self.assertEqual(review["sender_card_last4"], "0001")
+        self.assertEqual(review["recipient_card_last4"], "0002")
+        self.assertEqual(review["transactions_last_10_min"], 2)
+        self.assertEqual(review["reasons"][0]["feature"], "Yangi qurilma")
+
     async def test_approval_is_once_and_never_overdraws(self):
-        first = await self._approve(self.transaction_id, "approve-1")
-        replay = await self._approve(self.transaction_id, "approve-2")
-        insufficient = await self._approve(
-            self.insufficient_transaction_id, "approve-3"
+        first = await self.client.post(
+            f"/admin/reviews/{self.transaction_id}/approve/",
+            headers=self.admin_headers,
+        )
+        replay = await self.client.post(
+            f"/admin/reviews/{self.transaction_id}/approve/",
+            headers=self.admin_headers,
+        )
+        insufficient = await self.client.post(
+            f"/admin/reviews/{self.insufficient_transaction_id}/approve/",
+            headers=self.admin_headers,
         )
 
         self.assertEqual(first.status_code, 200)
-        self.assertEqual(replay.status_code, 200)
-        self.assertEqual(insufficient.status_code, 200)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(insufficient.status_code, 409)
         async with self.session_factory() as session:
             sender_balance = await session.scalar(
                 select(Cards.balance).where(Cards.id == self.sender_card.id)
@@ -188,34 +223,32 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(approved.transaction_status, "COMPLETED")
         self.assertEqual(still_pending.transaction_status, "Pending Review")
         self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0].reviewer_username, "review-admin")
 
-    async def test_webhook_secret_and_admin_identity_are_required(self):
-        bad_secret = await self.client.post(
-            "/telegram/webhook",
-            headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
-            json=self._callback_payload(self.transaction_id, "bad-secret"),
-        )
-        non_admin_payload = self._callback_payload(
-            self.transaction_id, "non-admin"
-        )
-        non_admin_payload["callback_query"]["from"]["id"] = 987654
-        non_admin = await self.client.post(
-            "/telegram/webhook",
-            headers={
-                "X-Telegram-Bot-Api-Secret-Token": main.WEBHOOK_SECRET
-            },
-            json=non_admin_payload,
+    async def test_rejection_does_not_move_balances(self):
+        response = await self.client.post(
+            f"/admin/reviews/{self.transaction_id}/reject/",
+            headers=self.admin_headers,
         )
 
-        self.assertEqual(bad_secret.status_code, 403)
-        self.assertEqual(non_admin.status_code, 200)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["transaction_status"], "REJECTED")
         async with self.session_factory() as session:
             sender_balance = await session.scalar(
                 select(Cards.balance).where(Cards.id == self.sender_card.id)
             )
+            recipient_balance = await session.scalar(
+                select(Cards.balance).where(
+                    Cards.id == self.recipient_card.id
+                )
+            )
             transaction = await session.get(Transaction, self.transaction_id)
+            review = await session.scalar(select(TransactionReview))
+
         self.assertEqual(sender_balance, 100_000)
-        self.assertEqual(transaction.transaction_status, "Pending Review")
+        self.assertEqual(recipient_balance, 1_000)
+        self.assertEqual(transaction.transaction_status, "REJECTED")
+        self.assertEqual(review.decision, "rejected")
 
     def test_clients_cannot_supply_server_derived_risk_signals(self):
         with self.assertRaises(ValidationError):
@@ -233,75 +266,6 @@ class TransactionReviewTests(unittest.IsolatedAsyncioTestCase):
                     "isFlaggedFraud": 1,
                 }
             )
-
-
-class FraudNotificationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_admin_alert_shows_model_and_context_decisions(self):
-        sent = {}
-
-        async def capture_message(text, reply_markup=None):
-            sent["text"] = text
-            sent["reply_markup"] = reply_markup
-            return True
-
-        with (
-            patch.object(
-                notification_bot, "send_telegram_message", capture_message
-            ),
-            patch.object(
-                notification_bot, "telegram_approval_enabled", return_value=True
-            ),
-        ):
-            await notification_bot.notify_transaction(
-                {
-                    "id": 13,
-                    "transaction_status": "Pending Review",
-                    "amount": 125_000,
-                    "currency": "UZS",
-                    "sender_name": "Ali Valiyev",
-                    "sender_phone": "+998901234567",
-                    "sender_card_number": "•••• 0001",
-                    "recipient_name": "Vali K.",
-                    "receiver_card_number": "•••• 0002",
-                    "city": "Tashkent",
-                    "country": "Uzbekistan",
-                    "device_name": "Test Browser",
-                    "is_new_device": True,
-                    "transactions_last_10_min": 4,
-                    "risk_score": 0.6,
-                    "model_risk_score": 0.12,
-                    "contextual_risk_score": 0.6,
-                    "fraud_threshold": 0.85,
-                    "review_threshold": 0.5,
-                    "is_fraud": False,
-                    "model_inputs": {
-                        "type": "TRANSFER",
-                        "step": 25,
-                        "amount": 125_000,
-                        "oldbalanceOrg": 250_000,
-                        "oldbalanceDest": 50_000,
-                        "isFlaggedFraud": 0,
-                    },
-                    "reasons": [
-                        {
-                            "feature": "Yangi qurilma",
-                            "description": "Qurilma bazada yo‘q",
-                        },
-                    ],
-                }
-            )
-
-        self.assertIn("Model ehtimoli: 12.0%", sent["text"])
-        self.assertIn("Model fraud chegarasi: 85.0%", sent["text"])
-        self.assertIn("Kontekst xavfi (qurilma/tezlik): 60.0%", sent["text"])
-        self.assertIn("Yakuniy risk: 60.0%", sent["text"])
-        self.assertIn("Yakuniy qaror: Pending Review (MEDIUM)", sent["text"])
-        self.assertIn("Jo‘natuvchi oldingi balansi: 250,000.00", sent["text"])
-        self.assertIn("Risk signallari:", sent["text"])
-        self.assertEqual(
-            sent["reply_markup"]["inline_keyboard"][1][0]["callback_data"],
-            "approve:13",
-        )
 
 
 if __name__ == "__main__":

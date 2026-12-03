@@ -95,6 +95,28 @@ def create_access_token(user: User) -> str:
     return f"{header}.{payload}.{_b64url_encode(signature)}"
 
 
+def create_admin_access_token(username: str) -> str:
+    now = int(time.time())
+    header = _b64url_encode(
+        json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode()
+    )
+    payload = _b64url_encode(
+        json.dumps(
+            {
+                "sub": "0",
+                "phone": username,
+                "role": "admin",
+                "iat": now,
+                "exp": now + ACCESS_TOKEN_TTL_SECONDS,
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+    signature = hmac.new(_signing_key(), signing_input, hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64url_encode(signature)}"
+
+
 def decode_access_token(token: str) -> dict[str, object]:
     try:
         header_text, payload_text, signature_text = token.split(".")
@@ -149,3 +171,28 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+async def get_current_admin(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> str:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Admin sifatida tizimga kiring",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    payload = decode_access_token(credentials.credentials)
+    configured_username = os.getenv("ADMIN_USERNAME")
+    if (
+        payload.get("role") != "admin"
+        or not configured_username
+        or payload.get("phone") != configured_username
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Admin tokeni noto‘g‘ri yoki bekor qilingan",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return configured_username

@@ -4,25 +4,16 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
-import logging
+import os
 from pathlib import Path
-import re
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
-import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import aliased
 
 from app.database import create_tables, get_db
-from app.fraud.bot import (
-    ADMIN_ID,
-    WEBHOOK_SECRET,
-    answer_callback_query,
-    configure_telegram_webhook,
-    edit_telegram_message,
-)
-from app.fraud.notification_bot import notify_transaction
 from app.ml.predict import REVIEW_RISK_THRESHOLD, predict_transaction
 from app.models import (
     Cards,
@@ -36,6 +27,7 @@ from app.schemas import (
     GetProfil,
     GetUserBalance,
     GetUserCards,
+    AdminLoginRequest,
     LoginRequest,
     RecipientLookup,
     TransactionCreate,
@@ -43,13 +35,13 @@ from app.schemas import (
 )
 from app.security import (
     create_access_token,
+    create_admin_access_token,
+    get_current_admin,
     get_current_user,
     hash_password,
     is_password_hash,
     verify_password,
 )
-
-logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -57,13 +49,6 @@ async def lifespan(app: FastAPI):
     print("Creating database tables...")
     await create_tables()
     print("Database tables created!")
-    try:
-        await configure_telegram_webhook()
-    except (RuntimeError, httpx.HTTPError):
-        logger.exception(
-            "Could not configure the Telegram webhook; API will continue "
-            "without a registered Telegram callback"
-        )
     yield
 
 
@@ -112,6 +97,11 @@ async def login_page():
 @app.get("/register/", include_in_schema=False)
 async def register_page():
     return FileResponse(Path(__file__).parent / "static" / "register.html")
+
+
+@app.get("/admin/", include_in_schema=False)
+async def admin_page():
+    return FileResponse(Path(__file__).parent / "static" / "admin.html")
 
 
 @transaction_router.post("/add/")
@@ -163,7 +153,6 @@ async def create_transaction(
 
     user_agent = request.headers.get("user-agent", "")[:512]
     is_new_device = True
-    device_name = user_agent or "Noma’lum qurilma"
     if device_id:
         if not 16 <= len(device_id) <= 128:
             raise HTTPException(
@@ -277,55 +266,6 @@ async def create_transaction(
 
     await db.commit()
 
-    admin_notified: bool | None = None
-    if transaction_status == "Pending Review":
-        try:
-            sender_user = await db.get(User, sender_id)
-            recipient_user = await db.get(User, receiver_id)
-            if sender_user is None or recipient_user is None:
-                raise RuntimeError("Tranzaksiya foydalanuvchisi topilmadi")
-            await notify_transaction(
-                {
-                    "id": prediction_data.id,
-                    "sender_card_number": f"•••• {sender_obj.pan_masked[-4:]}",
-                    "receiver_card_number": f"•••• {receiver_obj.pan_masked[-4:]}",
-                    "sender_name": (
-                        f"{sender_user.first_name} {sender_user.last_name}"
-                    ),
-                    "sender_phone": sender_user.phone,
-                    "recipient_name": (
-                        f"{recipient_user.first_name} "
-                        f"{recipient_user.last_name[:1].upper() or '?'}."
-                    ),
-                    "amount": transaction_in.amount,
-                    "currency": transaction_in.currency,
-                    "city": transaction_in.city,
-                    "country": transaction_in.country,
-                    "device_name": device_name,
-                    "is_new_device": is_new_device,
-                    "transactions_last_10_min": recent_transaction_count,
-                    "risk_score": risk_score,
-                    "model_risk_score": float(prediction["model_risk_score"]),
-                    "contextual_risk_score": float(
-                        prediction["contextual_risk_score"]
-                    ),
-                    "fraud_threshold": float(prediction["fraud_threshold"]),
-                    "review_threshold": REVIEW_RISK_THRESHOLD,
-                    "is_fraud": bool(prediction["is_fraud"]),
-                    "status": status,
-                    "transaction_status": transaction_status,
-                    "reasons": prediction["reasons"],
-                    "model_inputs": prediction_in,
-                }
-            )
-            admin_notified = True
-        except (RuntimeError, httpx.HTTPError):
-            admin_notified = False
-            logger.exception(
-                "Could not send notification for transaction %s",
-                prediction_data.id,
-            )
-
     return {
         "transaction_id": prediction_data.id,
         "transaction_status": transaction_status,
@@ -338,7 +278,7 @@ async def create_transaction(
         "is_fraud": prediction["is_fraud"],
         "reasons": prediction["reasons"],
         "status": status,
-        "admin_notified": admin_notified,
+        "review_queued": transaction_status == "Pending Review",
     }
 
 
@@ -371,143 +311,133 @@ async def lookup_recipient(
     }
 
 
-@app.post("/telegram/webhook", include_in_schema=False)
-async def telegram_webhook(
-    payload: dict,
-    db: AsyncSession = Depends(get_db),
-    secret_token: str | None = Header(
-        default=None, alias="X-Telegram-Bot-Api-Secret-Token"
-    ),
-):
-    if not WEBHOOK_SECRET or not hmac.compare_digest(
-        secret_token or "", WEBHOOK_SECRET
+@app.post("/admin/login/")
+async def admin_login(login_in: AdminLoginRequest):
+    configured_username = os.getenv("ADMIN_USERNAME")
+    configured_password = os.getenv("ADMIN_PASSWORD")
+    if (
+        not configured_username
+        or len(configured_username) > 32
+        or not configured_password
+        or len(configured_password) < 12
     ):
-        raise HTTPException(status_code=403, detail="Webhook token noto‘g‘ri")
-    if not ADMIN_ID or not ADMIN_ID.isdigit():
         raise HTTPException(
             status_code=503,
-            detail="Telegram admin ID sozlanmagan",
+            detail=(
+                "ADMIN_USERNAME va kamida 12 belgili ADMIN_PASSWORD "
+                "serverda sozlanishi kerak"
+            ),
         )
 
-    callback = payload.get("callback_query")
-    if not isinstance(callback, dict):
-        return {"ok": True}
-    callback_id = callback.get("id")
-    actor = callback.get("from")
-    message = callback.get("message")
-    if not isinstance(callback_id, str) or not isinstance(actor, dict):
-        return {"ok": True}
-    if str(actor.get("id")) != ADMIN_ID:
-        await answer_callback_query(
-            callback_id, "Bu amal uchun ruxsatingiz yo‘q.", show_alert=True
-        )
-        return {"ok": True}
-    if not isinstance(message, dict):
-        return {"ok": True}
-    chat = message.get("chat")
-    if not isinstance(chat, dict) or str(chat.get("id")) != ADMIN_ID:
-        await answer_callback_query(
-            callback_id, "Faqat adminning shaxsiy chatida ishlaydi.", show_alert=True
-        )
-        return {"ok": True}
-
-    callback_data = callback.get("data")
-    match = (
-        re.fullmatch(r"(contact|approve):([1-9][0-9]*)", callback_data)
-        if isinstance(callback_data, str)
-        else None
+    username_matches = hmac.compare_digest(
+        login_in.username, configured_username
     )
-    if match is None:
-        await answer_callback_query(callback_id, "Tugma ma’lumoti noto‘g‘ri.")
-        return {"ok": True}
+    password_matches = hmac.compare_digest(
+        login_in.password, configured_password
+    )
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Login yoki parol noto‘g‘ri")
 
-    action, transaction_id_text = match.groups()
-    transaction = await db.get(Transaction, int(transaction_id_text))
+    return {
+        "access_token": create_admin_access_token(configured_username),
+        "token_type": "bearer",
+    }
+
+
+def _review_reasons(raw_reasons: str | None) -> list:
+    if not raw_reasons:
+        return []
+    try:
+        reasons = json.loads(raw_reasons)
+    except json.JSONDecodeError:
+        return raw_reasons.splitlines()
+    return reasons if isinstance(reasons, list) else [reasons]
+
+
+@app.get("/admin/reviews/")
+async def list_pending_reviews(
+    db: AsyncSession = Depends(get_db),
+    _admin_username: str = Depends(get_current_admin),
+):
+    sender = aliased(User)
+    recipient = aliased(User)
+    sender_card = aliased(Cards)
+    recipient_card = aliased(Cards)
+    result = await db.execute(
+        select(
+            Transaction,
+            FraudResult,
+            sender,
+            recipient,
+            sender_card,
+            recipient_card,
+        )
+        .join(FraudResult, FraudResult.transaction_id == Transaction.id)
+        .join(sender, sender.id == Transaction.sender_id)
+        .join(recipient, recipient.id == Transaction.receiver_id)
+        .join(sender_card, sender_card.id == Transaction.sender_card_number)
+        .join(recipient_card, recipient_card.id == Transaction.receiver_card_number)
+        .where(Transaction.transaction_status == "Pending Review")
+        .order_by(Transaction.created_at.desc())
+        .limit(100)
+    )
+    reviews = []
+    for transaction, fraud_result, sender_user, recipient_user, from_card, to_card in result:
+        reviews.append(
+            {
+                "id": transaction.id,
+                "amount": transaction.amount,
+                "currency": transaction.currency,
+                "status": transaction.transaction_status,
+                "created_at": transaction.created_at.isoformat(),
+                "sender_name": f"{sender_user.first_name} {sender_user.last_name}",
+                "sender_phone": sender_user.phone,
+                "sender_card_last4": from_card.pan_masked[-4:],
+                "recipient_name": (
+                    f"{recipient_user.first_name} "
+                    f"{recipient_user.last_name[:1].upper()}."
+                ),
+                "recipient_card_last4": to_card.pan_masked[-4:],
+                "city": transaction.city,
+                "country": transaction.country,
+                "risk_score": fraud_result.risk_score,
+                "fraud_status": fraud_result.status,
+                "reasons": _review_reasons(fraud_result.reasons),
+                "transactions_last_10_min": transaction.transactions_last_10_min,
+                "is_new_device": transaction.is_new_device,
+            }
+        )
+    return {"reviews": reviews}
+
+
+async def _finish_admin_review(
+    transaction_id: int,
+    decision: str,
+    admin_username: str,
+    db: AsyncSession,
+):
+    transaction = await db.get(Transaction, transaction_id)
     if transaction is None:
-        await answer_callback_query(
-            callback_id, "Tranzaksiya topilmadi.", show_alert=True
-        )
-        return {"ok": True}
-
-    if action == "contact":
-        sender = await db.get(User, transaction.sender_id)
-        if sender is None:
-            await answer_callback_query(
-                callback_id, "Foydalanuvchi topilmadi.", show_alert=True
-            )
-            return {"ok": True}
-        await answer_callback_query(
-            callback_id,
-            f"{sender.first_name} {sender.last_name}\nTelefon: {sender.phone}",
-            show_alert=True,
-        )
-        return {"ok": True}
-
-    if transaction.transaction_status != "Pending Review":
-        await answer_callback_query(
-            callback_id,
-            f"Tranzaksiya allaqachon {transaction.transaction_status}.",
-            show_alert=True,
-        )
-        return {"ok": True}
+        raise HTTPException(status_code=404, detail="Tranzaksiya topilmadi")
 
     claim = await db.execute(
         update(Transaction)
         .where(
-            Transaction.id == transaction.id,
+            Transaction.id == transaction_id,
             Transaction.transaction_status == "Pending Review",
         )
         .values(transaction_status="APPROVING")
     )
     if claim.rowcount != 1:
         await db.rollback()
-        await answer_callback_query(
-            callback_id, "Tranzaksiya allaqachon ko‘rib chiqilmoqda."
+        raise HTTPException(
+            status_code=409,
+            detail="Tranzaksiya allaqachon ko‘rib chiqilgan yoki jarayonda",
         )
-        return {"ok": True}
 
-    transfer_amount = Decimal(str(transaction.amount))
-    debit = await db.execute(
-        update(Cards)
-        .where(
-            Cards.id == transaction.sender_card_number,
-            Cards.user_id == transaction.sender_id,
-            Cards.is_active.is_(True),
-            Cards.balance >= transfer_amount,
-        )
-        .values(balance=Cards.balance - transfer_amount)
-    )
-    if debit.rowcount != 1:
-        await db.rollback()
-        await answer_callback_query(
-            callback_id,
-            "Jo‘natuvchi kartada mablag‘ yetarli emas. O‘tkazma bajarilmadi.",
-            show_alert=True,
-        )
-        return {"ok": True}
-
-    credit = await db.execute(
-        update(Cards)
-        .where(
-            Cards.id == transaction.receiver_card_number,
-            Cards.user_id == transaction.receiver_id,
-            Cards.is_active.is_(True),
-        )
-        .values(balance=Cards.balance + transfer_amount)
-    )
-    if credit.rowcount != 1:
-        await db.rollback()
-        await answer_callback_query(
-            callback_id,
-            "Qabul qiluvchi karta faol emas. O‘tkazma bajarilmadi.",
-            show_alert=True,
-        )
-        return {"ok": True}
-
-    transaction.transaction_status = "COMPLETED"
     fraud_result = await db.scalar(
         select(FraudResult).where(
-            FraudResult.transaction_id == transaction.id
+            FraudResult.transaction_id == transaction_id
         )
     )
     if fraud_result is None:
@@ -516,24 +446,83 @@ async def telegram_webhook(
             status_code=500,
             detail="Tranzaksiya uchun fraud natijasi topilmadi",
         )
-    fraud_result.status = "approved_after_review"
+
+    if decision == "rejected":
+        transaction.transaction_status = "REJECTED"
+        fraud_result.status = "rejected_after_review"
+    else:
+        transfer_amount = Decimal(str(transaction.amount))
+        debit = await db.execute(
+            update(Cards)
+            .where(
+                Cards.id == transaction.sender_card_number,
+                Cards.user_id == transaction.sender_id,
+                Cards.is_active.is_(True),
+                Cards.balance >= transfer_amount,
+            )
+            .values(balance=Cards.balance - transfer_amount)
+        )
+        if debit.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Jo‘natuvchi kartada mablag‘ yetarli emas",
+            )
+
+        credit = await db.execute(
+            update(Cards)
+            .where(
+                Cards.id == transaction.receiver_card_number,
+                Cards.user_id == transaction.receiver_id,
+                Cards.is_active.is_(True),
+            )
+            .values(balance=Cards.balance + transfer_amount)
+        )
+        if credit.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Qabul qiluvchi karta faol emas",
+            )
+
+        transaction.transaction_status = "COMPLETED"
+        fraud_result.status = "approved_after_review"
+
     db.add(
         TransactionReview(
-            transaction_id=transaction.id,
-            admin_telegram_id=ADMIN_ID,
-            decision="approved",
+            reviewer_username=admin_username,
+            transaction_id=transaction_id,
+            decision=decision,
         )
     )
     await db.commit()
-    await answer_callback_query(
-        callback_id, "Shaxs tasdiqlandi va o‘tkazma bajarildi."
+    return {
+        "transaction_id": transaction_id,
+        "transaction_status": transaction.transaction_status,
+        "decision": decision,
+    }
+
+
+@app.post("/admin/reviews/{transaction_id}/approve/")
+async def approve_pending_review(
+    transaction_id: int,
+    db: AsyncSession = Depends(get_db),
+    admin_username: str = Depends(get_current_admin),
+):
+    return await _finish_admin_review(
+        transaction_id, "approved", admin_username, db
     )
-    await edit_telegram_message(
-        int(chat["id"]),
-        int(message["message_id"]),
-        f"✅ Tranzaksiya #{transaction.id} tekshirildi va bajarildi.",
+
+
+@app.post("/admin/reviews/{transaction_id}/reject/")
+async def reject_pending_review(
+    transaction_id: int,
+    db: AsyncSession = Depends(get_db),
+    admin_username: str = Depends(get_current_admin),
+):
+    return await _finish_admin_review(
+        transaction_id, "rejected", admin_username, db
     )
-    return {"ok": True}
 
 
 @user_router.get("/me/", response_model=GetProfil)

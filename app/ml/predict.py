@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
 from collections.abc import Sequence
@@ -12,8 +13,31 @@ import pandas as pd
 
 
 MODEL_PATH = Path(__file__).resolve().with_name("model.pkl")
+MODEL_META_PATH = Path(__file__).resolve().with_name("model_meta.json")
 REVIEW_RISK_THRESHOLD = 0.50
-FRAUD_THRESHOLD = 0.50
+
+
+def _load_threshold() -> float:
+    if not MODEL_META_PATH.is_file():
+        return 0.50
+
+    with MODEL_META_PATH.open(encoding="utf-8") as metadata_file:
+        metadata = json.load(metadata_file)
+
+    threshold = metadata.get("fraud_threshold") if isinstance(metadata, dict) else None
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not np.isfinite(threshold)
+        or not 0.0 <= threshold <= 1.0
+    ):
+        raise ValueError(
+            f"Invalid fraud_threshold in model metadata: {MODEL_META_PATH}"
+        )
+    return float(threshold)
+
+
+FRAUD_THRESHOLD = _load_threshold()
 
 
 class PredictionReason(TypedDict):

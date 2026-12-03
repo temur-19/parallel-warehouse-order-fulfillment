@@ -39,31 +39,41 @@ double-precision arrays. Results are written to `benchmark_results/`:
 Install the dependencies and train the model offline:
 
 ```bash
-pip install -r requirements.txt
+venv/bin/python -m pip install -r requirements.txt
+venv/bin/python -m app.ml.train --workers 8 --neg-ratio 20
 ```
 
-Training reads `data/PS_20174392719_1491204439457_log.csv` and uses
-`isFraud` as the target (`1` for fraud, `0` for legitimate transactions).
-Categorical columns are one-hot encoded, with infrequent values grouped to
-limit high-cardinality expansion. The trainer uses Python multiprocessing to
-divide the training data between CPU processes.
+The trainer uses only the same six raw features supplied by the API:
+`step`, `amount`, `oldbalanceOrg`, `oldbalanceDest`, `isFlaggedFraud`, and
+`type`. It filters to `TRANSFER` and `CASH_OUT`, then creates
+`amount_log`, `amount_to_balance`, `balance_after_transfer`, `drains_account`,
+`dest_is_empty`, and `hour_of_day` inside the saved scikit-learn pipeline.
+Each bag includes all fraud rows and a different random sample of legitimate
+rows (20:1 by default).
 
-Because histogram gradient boosting requires dense input, the encoded
-features are converted to a dense matrix during training. The trained model is
-saved to `app/ml/model.pkl`. The training script reports holdout
-accuracy, precision, recall, F1-score, and ROC-AUC.
+CSV input is loaded with PyArrow and reduced dtypes. A filtered Parquet cache
+is created beside the input and reused while its source file path, size, and
+modification time remain unchanged. Disable the cache with `--no-cache`.
+Training uses stratified 80/20 train/test and a further 80/20
+train/validation split. The validation set selects the threshold that
+maximizes F1; that threshold is saved to `app/ml/model_meta.json`.
+`app/ml/model.pkl` contains a list of fitted sklearn pipelines.
 
-Run from the project root:
+Examples from the project root:
 
 ```bash
-venv/bin/python -m app.ml.train
+venv/bin/python -m app.ml.train --workers 8 --neg-ratio 20
+venv/bin/python -m app.ml.train --data /path/to/synthetic.csv --workers 2 --neg-ratio 3 --no-cache
+venv/bin/python -m app.ml.train --benchmark --workers 8
 ```
 
-The trainer splits the dataset into stratified training shards and sends each
-shard to a separate Python CPU process. It combines the fitted pipelines into
-a CPU ensemble and saves it to `app/ml/model.pkl`.
-The ensemble trains on a fraction of the training rows per model, so compare
-its evaluation metrics with prior results before using it in production.
+`--workers` defaults to the available physical CPU count and limits
+OpenMP/BLAS threads in each process to avoid CPU oversubscription. The
+`--benchmark` mode runs the same number of bags with 1, 2, 4, … workers and
+writes speedup/efficiency results to `benchmark_results/train_scaling.csv`;
+it does not overwrite the model artifacts. The trainer prints load, split,
+bag, fit, predict, and total timings plus ROC-AUC, PR-AUC, precision, recall,
+F1, and confusion matrices for both threshold 0.50 and the selected threshold.
 
 `app.ml.predict.predict_transaction(data)` loads `app/ml/model.pkl` on first
 use and returns the raw model probability (`model_risk_score`), fraud
@@ -103,44 +113,34 @@ The recipient-card lookup endpoint returns only the cardholder's first name
 and last-name initial. The dashboard displays that name after a valid card
 number is entered.
 
-### Telegram review and approval
-
-For private admin alerts and the approve/contact buttons, configure the
-following private environment variables:
+### Admin review panel
 
 ```text
-TELEGRAM_BOT_TOKEN=<bot token>
-TELEGRAM_ADMIN_ID=<numeric admin chat/user ID>
-TELEGRAM_WEBHOOK_URL=https://<public-host>/telegram/webhook
-TELEGRAM_WEBHOOK_SECRET=<random secret of at least 32 characters>
+ADMIN_USERNAME=<admin login>
+ADMIN_PASSWORD=<private password, at least 12 characters>
 ```
 
-Generate a Telegram webhook secret, for example, with
-`openssl rand -hex 32`.
-The admin must start the bot once in a private chat before the bot can message
-them. The application registers the webhook at startup. The webhook requires
-Telegram's secret-token header and accepts callbacks only from the configured
-admin in the admin's private chat. Approval buttons are included only after
-Telegram confirms webhook registration; the HTTPS endpoint must be publicly
-reachable from Telegram, not just from the development machine. A suspicious
-transfer remains pending and does not reserve or debit balance. The alert
-includes the sender's name and phone, card suffixes, recipient name, location,
-recent-attempt count, device label, and risk reasons. The admin can retrieve
-the phone number from the
-contact button and must independently call and verify the customer before
-pressing the approval button. That one-time action atomically debits and
-credits the internal account balances and records the admin decision.
-Notification failures are logged and surfaced in the transfer response.
-The alert separates model probability and its trained fraud threshold from
-the context score and final review risk, and lists the actual feature values
-passed to the model. Combined risk is the maximum of model probability and
-context score; it is held for review at 50%, while the model fraud verdict
-uses the threshold stored in the trained artifact.
+Add these values to the private project `.env` file. Set a strong
+`JWT_SECRET_KEY` there as well, and restrict `.env` permissions (for example,
+`chmod 600 .env`). Open `/admin/` and sign in with the configured admin
+credentials. The panel lists pending transactions and refreshes every 30
+seconds; an admin can review the sender's phone, masked card suffixes,
+location, recent transaction count, risk score, and model reasons.
+
+The admin must independently contact and verify the customer before approving.
+Approval atomically debits and credits the internal account balances; rejecting
+a transaction does not move funds. Decisions are recorded with the admin
+username. Admin credentials are separate from regular user accounts.
+
+The admin panel does not need Telegram, a Telegram webhook, or a public domain.
+It can be used over localhost or a private network. Do not expose the login or
+financial details over plain HTTP on the public internet; use HTTPS or restrict
+access to a trusted VPN/private network.
 
 This repository implements a local demo ledger, not settlement through a
-real bank or card network. The Telegram approval must not be used to move
-real funds without a bank's authenticated identity-verification process,
-authorization controls, and payment-rail integration.
+real bank or card network. Admin approval must not be used to move real funds
+without a bank's authenticated identity-verification process, authorization
+controls, and payment-rail integration.
 
 ### User login and banking dashboard
 
@@ -164,20 +164,6 @@ generate a strong value with `python -c "import secrets; print(secrets.token_url
 The token is required for transfers and transaction-detail requests, and a
 transfer can only be sent from the logged-in user's own card.
 
-### CPU Parallel Training
-
-Training uses Python `multiprocessing` and scikit-learn on ordinary CPU
-servers. It does not require NVIDIA CUDA, PyTorch, MPI, or OpenMP setup:
-
-```bash
-venv/bin/python -m app.ml.train
-```
-
-The trained CPU ensemble is saved to `app/ml/model.pkl` and loaded by the
-prediction API. `python -m app.ml.cuda_train` remains as a compatibility
-entry point for existing run commands, but now starts CPU multiprocessing
-training.
-
 ## Docker deploy
 
 Model fayli tayyor bo‘lgach Docker image va xizmatni ishga tushiring:
@@ -192,16 +178,27 @@ Ilova `http://localhost:8000` manzilida ochiladi. Deploy holatini tekshirish:
 curl http://localhost:8000/health
 ```
 
-JavaScript frontend, login va register sahifalari FastAPI orqali bir xil
-domenning `/`, `/login/` va `/register/` yo‘llarida ochiladi.
+JavaScript frontend, login, register va admin panel sahifalari FastAPI orqali
+`/`, `/login/`, `/register/` va `/admin/` yo‘llarida ochiladi.
 
-Kalitlarni `.env` ichida saqlang; Docker image ichiga `.env` nusxalanmaydi.
-Production server uchun `TELEGRAM_WEBHOOK_URL` Internetdan yetib keladigan
-HTTPS URL bo‘lishi kerak. Masalan:
+Kalitlarni va admin hisob ma’lumotlarini `.env` ichida saqlang; Docker image
+ichiga `.env` nusxalanmaydi. Admin panel `/admin/` manzilida ochiladi.
+Compose host portini faqat `127.0.0.1` ga bog‘laydi; internetga vaqtincha
+HTTPS tunnel ochish uchun, Docker Compose ishlayotgan Linux serverda alohida
+terminal ochib quyidagini bajaring:
 
-```text
-TELEGRAM_WEBHOOK_URL=https://example.com/telegram/webhook
+```bash
+docker run --rm --network host cloudflare/cloudflared:latest tunnel --url http://127.0.0.1:8000
 ```
+
+Terminalda ko‘rsatilgan `https://....trycloudflare.com` manzili orqali
+`/admin/` sahifasini oching. Tunnel ishlashi uchun terminal ochiq turishi
+kerak; qayta ishga tushirganda vaqtinchalik URL o‘zgaradi. Quick Tunnel
+demo/test uchun mo‘ljallangan, barqaror production manzili emas. U butun
+ilovani ochadi, faqat admin sahifasinigina emas. Kuchli admin parol ishlating
+va haqiqiy mijoz ma’lumotlarini vaqtinchalik uchinchi tomon tunnelidan
+o‘tkazmang; production uchun boshqariladigan tunnel va domen/TLS sozlamalarini
+ko‘rib chiqing.
 
 SQLite ma’lumotlar `api-data` Docker volume’ida saqlanadi:
 
